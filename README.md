@@ -1,13 +1,23 @@
 # hyprland-jit
 
-A just-in-time frame scheduler for **Hyprland 0.57.2** on Linux. This is a
-patch to the host's Hyprland package, not a second desktop distribution.
-It preserves the host's dependencies, patches, wrapper and session files.
+A slop patch for **Hyprland 0.57.2** on Linux. Traditionally, hyprland preforms renders
+aot at the start of each frame. This is fine for 90% of workloads, but on my personal
+device, i much prefer seeing inputs as fast as possible. This fork moves rendering into
+a timing window where it'll finish just in time of making the next commit window, allowing
+for much more same frame inputs and preventing waits of around 33ms on my 60hz display. The
+buffer algos used are incredibly niave and horrible, i haven't taken any time to tune them.
 
-On fixed-refresh DRM outputs, the scheduler estimates how long composition and
-display submission will take, then delays the start of composition so newer
-client updates can make the next refresh. It doesn't enable tearing, render
-speculative frames or modify input. A late estimate can cost a refresh.
+I also experimented with some aot rendering where composition would happen at the start of the
+frame, but would stay uncommitted to the kernel until we could be sure we won't have time to
+process another input. This processing would just send the input to whatever processes were
+registered to take it and redraw segements that have changed. This went well, but had limited 
+gains over doing jit (also introduced scrolling inconsistencies) so i've kept this version.
+
+Tested on a Aurora NixOS with an m5 Apple macbook air 13. btw the internal display has a 1.5ms 
+window that the drm atomic commit must be submitted before. The aurora maintainers noted this
+about external displays, but i couldn't find a reference of this for the internal. Anyway, this
+patch has worked wonders on making the 60hz screen nicer to interact with, it feels much closer 
+or identical to macos. If only the linux pipelines were so well integrated.
 
 ## NixOS
 
