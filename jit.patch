@@ -1,0 +1,723 @@
+diff --git a/src/config/values/ConfigValues.cpp b/src/config/values/ConfigValues.cpp
+index deabc8a..c11d30c 100644
+--- a/src/config/values/ConfigValues.cpp
++++ b/src/config/values/ConfigValues.cpp
+@@ -672,6 +672,10 @@ std::vector<SP<IValue>> Values::getConfigValues() {
+         MS<Bool>("render:send_content_type", "Report content type to allow monitor profile autoswitch", true),
+         MS<Int>("render:cm_auto_hdr", "Auto-switch to hdr mode when fullscreen app is in hdr", 1,
+                 {.min = 0, .max = 2, .map = OptionMap{{"disable", 0}, {"hdr", 1}, {"hdredid", 2}}}),
++        MS<Bool>("render:jit_tail", "Track recurring render overruns and scheduled misses in GPU-aware JIT mode.", true),
++        MS<Bool>("render:jit_calibrate", "Learn a per-output display reserve in GPU-aware JIT mode.", true),
++        MS<Bool>("render:jit_gpu", "Include GPU readiness in JIT cost estimates.", true),
++        MS<Int>("render:jit_profile", "Just-in-time frame scheduling: 0 off, 1 conservative, 2 balanced, 3 aggressive.", 1, {.min = 0, .max = 3}),
+         MS<Bool>("render:new_render_scheduling", "enable new render scheduling, which should improve FPS on underpowered devices.", false),
+         MS<Bool>("render:async_commit", "Submit eligible output commits asynchronously.", false),
+         MS<Int>("render:non_shader_cm", "Enable CM without shader.", 3, {.min = 0, .max = 3, .map = OptionMap{{"disable", 0}, {"always", 1}, {"ondemand", 2}, {"ignore", 3}}}),
+diff --git a/src/output/JitBudget.hpp b/src/output/JitBudget.hpp
+new file mode 100644
+index 0000000..a675767
+--- /dev/null
++++ b/src/output/JitBudget.hpp
+@@ -0,0 +1,148 @@
++#pragma once
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++
++namespace Monitor {
++    // Per output. All timestamps and duration estimates in monotonic microseconds.
++    class CJitBudget {
++      public:
++        static constexpr int64_t MIN_WAIT_US = 1000;
++
++        static int64_t           periodFor(double hz) {
++            return std::isfinite(hz) && hz >= 20 && hz <= 1000 ? std::llround(1'000'000.0 / hz) : 0;
++        }
++
++        // A change of output mode or policy invalidates both phase and cost history.
++        bool configure(int profile, int64_t period, bool tail = true) {
++            if (profile < 1 || profile > 3 || period <= floorFor(profile) + MIN_WAIT_US)
++                profile = 0;
++            if (profile == m_profile && period == m_period && tail == m_tail)
++                return false;
++            *this     = CJitBudget{};
++            m_profile = profile;
++            m_tail    = tail;
++            m_period  = period;
++            return true;
++        }
++
++        bool enabled() const {
++            return m_profile != 0;
++        }
++        void presented(int64_t stamp, bool probe = false) {
++            if (!enabled())
++                return;
++            const auto gap    = stamp - m_last;
++            const bool valid  = stamp > 0 && m_last > 0;
++            const bool single = valid && gap > m_period * 3 / 4 && gap < m_period * 5 / 4;
++            // Keep phase lock across a single skipped refresh only when we targeted
++            // that refresh and the new timestamp still agrees with our phase.
++            const bool skipped = valid && m_expected == target() && gap > m_period * 15 / 8 && gap < m_period * 17 / 8;
++            // Only a timed frame with a trustworthy presentation interval can
++            // train the slow path. Idle, warmup and calibration are not hits.
++            if (m_tail && !probe && m_expected == target() && (single || skipped)) {
++                recordCost(m_cost);
++                if (skipped)
++                    m_guard = std::min<int64_t>({m_guard + 125, m_period / 8, 1250});
++                else if (m_guard && ++m_decay == 8) {
++                    --m_guard;
++                    m_decay = 0;
++                }
++            }
++            if (skipped) {
++                // Intentional boundary tests train calibration, not workload backoff.
++                if (!probe) {
++                    const auto step = 250LL << std::min(m_consecutive, 2);
++                    m_extra         = std::min<int64_t>({m_period / 4, 3000, m_extra + step});
++                    m_consecutive   = std::min(2, m_consecutive + 1);
++                }
++            } else {
++                m_consecutive = 0;
++                m_streak      = single ? std::min(4, m_streak + 1) : 0;
++                if (single)
++                    m_extra = std::max<int64_t>(0, m_extra - 25);
++                else
++                    m_extra = 0;
++            }
++            m_last     = stamp;
++            m_expected = 0;
++        }
++        int64_t backoff() const {
++            return m_extra;
++        }
++
++        bool tailEnabled() const {
++            return m_tail;
++        }
++        int64_t tailCost() const {
++            return m_tailCost;
++        }
++        int64_t guard() const {
++            return m_guard;
++        }
++
++        // Never move the target when more damage arrives. Don't arm a timer for a trivial gain.
++        int64_t wake(int64_t now, int64_t reserve = 0) const {
++            if (!enabled() || m_streak < 4 || now < m_last || now >= target())
++                return 0;
++            const auto start = target() - budget(reserve);
++            return start > now + MIN_WAIT_US ? start : 0;
++        }
++        void rendered(int64_t start, int64_t end, int64_t planned, int64_t expected) {
++            if (planned)
++                m_expected = expected;
++            // Includes timer overshoot, CPU submission and optionally the remaining GPU tail.
++            const auto cost = std::clamp<int64_t>(end - (planned ? planned : start), 0, 50000);
++            m_cost          = cost;
++            m_peak          = std::max<int64_t>(cost - m_mean, m_peak * 99 / 100);
++            m_mean          = (31 * m_mean + cost) / 32;
++        }
++        int64_t budget(int64_t reserve = 0) const {
++            if (!enabled())
++                return 0;
++            const auto p = POLICIES[m_profile];
++            // Two competing estimates, not two cumulative penalties. Keep the
++            // immediate overload response even when a long tail has not formed.
++            const auto fast   = std::max(p.minimum, m_mean) + m_peak * p.spikePercent / 100 + m_extra;
++            const auto slow   = std::max({p.minimum, m_mean, m_tailCost}) + m_guard;
++            const auto margin = std::max(p.margin, reserve);
++            // The tail only learns on timed frames. Leave room for dispatch and
++            // the minimum useful wait so old samples cannot pin JIT off at 240 Hz.
++            const auto ceiling = m_period - MIN_WAIT_US - 500;
++            return std::max(fast + margin, std::min(slow + margin, ceiling));
++        }
++        int64_t target() const {
++            return m_last + m_period;
++        }
++
++      private:
++        // Second highest of the last 128 scheduled costs (nearest-rank p99
++        // when full). One outlier only affects the fast path. Cap the effect
++        // of long stalls and keep collecting samples after an overload.
++        void recordCost(int64_t cost) {
++            m_window[m_next] = std::min(cost, m_period / 2);
++            m_next           = (m_next + 1) % m_window.size();
++            int64_t largest = 0, second = 0;
++            for (auto value : m_window) {
++                second  = std::max(second, std::min(largest, value));
++                largest = std::max(largest, value);
++            }
++            m_tailCost = second;
++        }
++        std::array<int64_t, 128> m_window{};
++        std::size_t              m_next = 0;
++        int64_t                  m_cost = 0, m_tailCost = 0, m_guard = 0;
++        int                      m_decay = 0;
++        bool                     m_tail  = false;
++        struct SPolicy {
++            int64_t minimum, margin, spikePercent;
++        };
++        static constexpr SPolicy POLICIES[] = {{0, 0, 0}, {2000, 2000, 100}, {1500, 1250, 75}, {1000, 800, 50}};
++        static constexpr int64_t floorFor(int profile) {
++            return POLICIES[profile].minimum + POLICIES[profile].margin;
++        }
++        int64_t m_period = 0, m_last = 0, m_expected = 0, m_mean = 3000, m_peak = 0, m_extra = 0;
++        int     m_profile = 0, m_streak = 0, m_consecutive = 0;
++    };
++}
+diff --git a/src/output/JitCache.hpp b/src/output/JitCache.hpp
+new file mode 100644
+index 0000000..0069abc
+--- /dev/null
++++ b/src/output/JitCache.hpp
+@@ -0,0 +1,73 @@
++#pragma once
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <filesystem>
++#include <format>
++#include <sstream>
++#include <string>
++#include <string_view>
++#include <fcntl.h>
++#include <unistd.h>
++
++namespace Monitor {
++    // No raw monitor strings in paths. Cache only display timing, never scene costs.
++    struct SJitCache {
++        std::filesystem::path file;
++
++        static SJitCache      forMode(std::string_view connector, std::string_view display, int width, int height, int64_t period) {
++            if (connector.empty() || display.empty() || width <= 0 || height <= 0 || period <= 0 || connector.size() + display.size() > 96)
++                return {};
++            const auto            xdg  = std::getenv("XDG_CACHE_HOME");
++            const auto            home = std::getenv("HOME");
++            std::filesystem::path base;
++            if (xdg && *xdg == '/')
++                base = xdg;
++            else if (home && *home == '/')
++                base = std::filesystem::path(home) / ".cache";
++            else
++                return {};
++            auto name = std::format("v1-{}x{}-{}", width, height, period);
++            for (auto field : {connector, display}) {
++                name += '-';
++                for (unsigned char ch : field)
++                    name += std::format("{:02x}", ch);
++            }
++            return {base / "hypr-jit" / name};
++        }
++
++        bool load(int64_t& low, int64_t& high) const {
++            if (file.empty())
++                return false;
++            int fd = open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
++            if (fd < 0)
++                return false;
++            char       buf[64];
++            const auto n = read(fd, buf, sizeof(buf));
++            close(fd);
++            if (n <= 0 || n == sizeof(buf))
++                return false;
++            std::istringstream input{std::string(buf, n)};
++            char               extra;
++            return (input >> low >> high) && !(input >> extra);
++        }
++
++        // One atomic replacement, queued outside the presentation callback.
++        void save(int64_t low, int64_t high) const {
++            if (file.empty())
++                return;
++            std::error_code error;
++            std::filesystem::create_directories(file.parent_path(), error);
++            if (error)
++                return;
++            auto       tmp = file.string() + ".XXXXXX";
++            const auto row = std::format("{} {}\n", low, high);
++            int        fd  = mkstemp(tmp.data());
++            if (fd < 0)
++                return;
++            const bool ok = write(fd, row.data(), row.size()) == static_cast<ssize_t>(row.size());
++            if (close(fd) || !ok || rename(tmp.c_str(), file.c_str()))
++                unlink(tmp.c_str());
++        }
++    };
++}
+diff --git a/src/output/JitCalibration.hpp b/src/output/JitCalibration.hpp
+new file mode 100644
+index 0000000..a408842
+--- /dev/null
++++ b/src/output/JitCalibration.hpp
+@@ -0,0 +1,126 @@
++#pragma once
++#include "JitTiming.hpp"
++#include "JitCache.hpp"
++
++namespace Monitor {
++    // One instance per output. Search in *measured* post-ready lead, not in
++    // wakeup time: a costly scene must not look like an earlier display latch.
++    class CJitCalibration {
++      public:
++        bool configure(int64_t period, int width, int height, std::string_view connector = {}, std::string_view display = {}) {
++            if (period == m_period && width == m_width && height == m_height && connector == m_connector && display == m_display)
++                return false;
++            *this       = {};
++            m_period    = period;
++            m_width     = width;
++            m_height    = height;
++            m_connector = connector;
++            m_display   = display;
++            m_cache     = SJitCache::forMode(connector, display, width, height, period);
++            int64_t low = 0, high = 0;
++            if (m_cache.load(low, high) && low > 0 && high > low && high <= period / 2 && high - low <= PRECISION_US) {
++                m_low    = low;
++                m_high   = high;
++                m_cached = true;
++            }
++            return true;
++        }
++
++        void pause() {
++            m_count = 0;
++        }
++
++        // Called only if the ordinary budget already permits a useful wait.
++        int64_t probeBudget(int64_t now) const {
++            if (!m_period || finished() || now < m_nextProbe || (m_deadline && now >= m_deadline) || !m_high || m_count < m_costs.size())
++                return 0;
++            auto costs = m_costs;
++            std::sort(costs.begin(), costs.end());
++            const auto typical = costs[costs.size() / 2];
++            // Allow a single outlier among six valid hits. Never probe under
++            // sustained jitter or if any frame consumed a third of the period.
++            const auto spread = std::min(costs.back() - costs[1], costs[costs.size() - 2] - costs.front());
++            if (costs.back() >= m_period / 3 || spread > 500)
++                return 0;
++            return typical + (m_low + m_high) / 2;
++        }
++
++        void observe(const SJitSample& s, bool probe) {
++            if (!m_period || finished())
++                return;
++            if (m_deadline && s.start >= m_deadline) {
++                m_expired = true;
++                return;
++            }
++            if (probe) {
++                // Space probes by elapsed time, not by a fixed fraction of the refresh rate.
++                if (!m_deadline)
++                    m_deadline = s.start + 6000000;
++                m_nextProbe = std::max(s.start, s.presented) + 250000;
++                ++m_probes;
++                if (s.late())
++                    ++m_missed;
++                pause();
++            }
++            const auto delta = s.presented - s.target;
++            const bool hit   = std::abs(delta) <= m_period / 8;
++            const bool miss  = std::abs(delta - m_period) <= m_period / 8;
++            if (!s.planned || s.period != m_period || !s.ready || s.attempts != 1 || s.commitEnd < s.start || (!hit && !miss)) {
++                pause();
++                return;
++            }
++            const auto ready = std::max(s.commitEnd, s.ready);
++            const auto lead  = s.target - ready;
++            if (miss)
++                pause();
++            if (lead <= 0 || lead > m_period / 2 || ready < s.planned)
++                return;
++            if (hit && !probe)
++                m_costs[m_count++ % m_costs.size()] = ready - s.planned;
++            // A hit is an upper bound. Ignore contradictory misses (e.g. a
++            // delayed driver worker) rather than poisoning the search.
++            if (hit && (!m_high || lead < m_high)) {
++                m_high = lead;
++                if (m_low >= m_high)
++                    m_low = 0;
++            } else if (miss && m_high && lead < m_high)
++                m_low = std::max(m_low, lead);
++        }
++
++        int64_t reserve() const {
++            if (!m_period || !m_high)
++                return 0;
++            // Include the whole KMS handoff in the learned lead. Do not add it twice.
++            const auto bound = finished() ? m_high : m_low;
++            return bound ? bound + 250 : 0;
++        }
++
++        bool locked() const {
++            return converged();
++        }
++        auto cacheWriter() const {
++            return [cache = m_cache, low = m_low, high = m_high] { cache.save(low, high); };
++        }
++        std::string describe() const {
++            const char* state = !m_period ? "off" : m_cached ? "cached" : converged() ? "locked" : finished() ? "limited" : "search";
++            return std::format("calibration={} bracket_us={}:{} reserve_us={} probes={} probe_misses={}", state, m_low, m_high, reserve(), m_probes, m_missed);
++        }
++
++      private:
++        bool converged() const {
++            return m_high && m_high - m_low <= PRECISION_US;
++        }
++        bool finished() const {
++            return converged() || m_expired || m_probes >= 20 || m_missed >= 10;
++        }
++        static constexpr int64_t PRECISION_US = 64;
++        SJitCache                m_cache;
++        std::string              m_connector, m_display;
++        bool                     m_cached = false, m_expired = false;
++        int64_t                  m_nextProbe = 0, m_deadline = 0;
++        int64_t                  m_period = 0, m_low = 0, m_high = 0;
++        int                      m_width = 0, m_height = 0, m_probes = 0, m_missed = 0;
++        std::array<int64_t, 6>   m_costs{};
++        size_t                   m_count = 0;
++    };
++}
+diff --git a/src/output/JitFence.hpp b/src/output/JitFence.hpp
+new file mode 100644
+index 0000000..8268495
+--- /dev/null
++++ b/src/output/JitFence.hpp
+@@ -0,0 +1,26 @@
++#pragma once
++#include <algorithm>
++#include <cstdint>
++#include <linux/sync_file.h>
++#include <sys/ioctl.h>
++
++namespace Monitor {
++    // Single non-waiting query. Reject errors, incomplete or oversized merged fences.
++    inline int64_t fenceTimeNs(int fd) {
++        if (fd < 0)
++            return 0;
++        sync_fence_info points[4]{};
++        sync_file_info  info{};
++        info.num_fences      = 4;
++        info.sync_fence_info = reinterpret_cast<uintptr_t>(points);
++        if (ioctl(fd, SYNC_IOC_FILE_INFO, &info) != 0 || info.status != 1 || !info.num_fences || info.num_fences > 4)
++            return 0;
++        int64_t last = 0;
++        for (unsigned i = 0; i < info.num_fences; ++i) {
++            if (points[i].status != 1 || !points[i].timestamp_ns)
++                return 0;
++            last = std::max<int64_t>(last, points[i].timestamp_ns);
++        }
++        return last;
++    }
++}
+diff --git a/src/output/JitTiming.hpp b/src/output/JitTiming.hpp
+new file mode 100644
+index 0000000..2d97038
+--- /dev/null
++++ b/src/output/JitTiming.hpp
+@@ -0,0 +1,23 @@
++#pragma once
++#include <algorithm>
++#include <array>
++#include <cstdint>
++
++namespace Monitor {
++    // All times in CLOCK_MONOTONIC microseconds. This measures readiness, not GPU busy time.
++    struct SJitSample {
++        int64_t  start = 0, cpuEnd = 0, planned = 0, target = 0, ready = 0, presented = 0, period = 0;
++        int64_t  commitEnd = 0;
++        uint32_t attempts = 0;
++        void     finish(int64_t fence, int64_t stamp) {
++            presented = stamp;
++            ready     = (fence >= start && fence > 0 && fence <= stamp) ? fence : 0;
++        }
++        int64_t end(bool feed) const {
++            return feed ? std::max(cpuEnd, ready) : cpuEnd;
++        }
++        bool late() const {
++            return planned && presented > target + period / 2;
++        }
++    };
++}
+diff --git a/src/output/Monitor.cpp b/src/output/Monitor.cpp
+index 7775fca..aa254fd 100644
+--- a/src/output/Monitor.cpp
++++ b/src/output/Monitor.cpp
+@@ -209,7 +209,7 @@ void CMonitor::onConnect(bool noRule) {
+                 g_pHyprRenderer->sendFrameEventsToWorkspace(mon, m_activeSpecialWorkspace, NOW);
+         }
+ 
+-        m_frameScheduler->onPresented();
++        m_frameScheduler->onPresented((flags & Aquamarine::IOutput::AQ_OUTPUT_PRESENT_HW_CLOCK) ? ts.tv_sec * 1000000LL + ts.tv_nsec / 1000 : 0);
+ 
+         m_events.presented.emit(Time::fromTimespec(&ts));
+     });
+@@ -2612,7 +2612,11 @@ bool CMonitorState::commit() {
+ 
+     ensureBufferPresent();
+ 
++    if (m_owner->m_frameScheduler)
++        m_owner->m_frameScheduler->beforeCommit();
+     bool ret = m_owner->m_output->commit();
++    if (m_owner->m_frameScheduler)
++        m_owner->m_frameScheduler->afterCommit();
+     return ret;
+ }
+ 
+diff --git a/src/output/MonitorFrameScheduler.cpp b/src/output/MonitorFrameScheduler.cpp
+index 7c76e17..4b452b3 100644
+--- a/src/output/MonitorFrameScheduler.cpp
++++ b/src/output/MonitorFrameScheduler.cpp
+@@ -1,9 +1,12 @@
+ #include "MonitorFrameScheduler.hpp"
++#include "JitFence.hpp"
+ #include "../config/ConfigValue.hpp"
+ #include "../Compositor.hpp"
+ #include "../render/Renderer.hpp"
+ #include "../managers/eventLoop/EventLoopManager.hpp"
+ #include "OutputCommitCoordinator.hpp"
++#include "../managers/fullscreen/FullscreenController.hpp"
++#include <utility>
+ 
+ using namespace Render::GL;
+ using namespace Monitor;
+@@ -53,7 +56,122 @@ void CMonitorFrameScheduler::onSyncFired() {
+     onFinishRender();
+ }
+ 
+-void CMonitorFrameScheduler::onPresented() {
++static int64_t monoUs() {
++    return std::chrono::duration_cast<std::chrono::microseconds>(Time::steadyNow().time_since_epoch()).count();
++}
++
++void CMonitorFrameScheduler::cancelJit() {
++    if (m_jitWake)
++        m_jitTimer->updateTimeout(std::nullopt);
++    m_jitWake   = 0;
++    m_jitTarget = 0;
++}
++
++void CMonitorFrameScheduler::updateJitPolicy() {
++    static auto PROFILE   = CConfigValue<Config::INTEGER>("render:jit_profile");
++    static auto GPU       = CConfigValue<Config::INTEGER>("render:jit_gpu");
++    const auto  m         = m_monitor.lock();
++    static auto TAIL      = CConfigValue<Config::INTEGER>("render:jit_tail");
++    static auto CALIBRATE = CConfigValue<Config::INTEGER>("render:jit_calibrate");
++    const auto  period    = m ? CJitBudget::periodFor(m->m_refreshRate) : 0;
++    const auto  reset     = m_calibration.configure(*PROFILE && *CALIBRATE && *GPU ? period : 0, m ? m->m_pixelSize.x : 0, m ? m->m_pixelSize.y : 0,
++                                               m ? std::string_view{m->m_name} : std::string_view{}, m ? std::string_view{m->m_shortDescription} : std::string_view{});
++    if (*GPU != m_useGpu) {
++        m_useGpu = *GPU;
++        m_budget  = {};
++    }
++    if (m_budget.configure(*PROFILE, period, *TAIL && *GPU) || reset) {
++        m_probe = false;
++        m_calibration.pause();
++        cancelJit();
++        m_gpuFence.reset();
++        m_composed = false;
++        m_sample   = {};
++    }
++}
++
++bool CMonitorFrameScheduler::jitEligible() {
++    const auto  m     = m_monitor.lock();
++    static auto NEW   = CConfigValue<Config::INTEGER>("render:new_render_scheduling");
++    static auto ASYNC = CConfigValue<Config::INTEGER>("render:async_commit");
++    return m && m->m_output && !*NEW && !*ASYNC && m->m_output->getBackend()->type() == Aquamarine::AQ_BACKEND_DRM && m->m_dpmsStatus && !m->m_vrrActive &&
++        !m->m_directScanoutIsActive && !m->isMirror() && m->m_mirrors.empty() && !m->m_tearingState.activelyTearing && !m->m_tearingState.nextRenderTorn &&
++        !m->m_pendingDpmsAnimation && !m->m_forceFullFrames && !Fullscreen::controller()->getFullscreenWindow(m);
++}
++
++bool CMonitorFrameScheduler::deferJit() {
++    if (m_jitWake)
++        return m_jitTimer->armed();
++    const auto now = monoUs();
++    m_jitWake      = m_budget.wake(now, m_calibration.reserve());
++    if (!m_jitWake)
++        return false;
++    m_jitTarget          = m_budget.target();
++    m_probe              = false;
++    const auto probeCost = m_calibration.probeBudget(now);
++    if (probeCost && m_jitTarget - probeCost > now + CJitBudget::MIN_WAIT_US) {
++        m_jitWake = m_jitTarget - probeCost;
++        m_probe   = true;
++    }
++    if (!m_jitTimer) {
++        m_jitTimer = makeShared<CEventLoopTimer>(
++            std::nullopt,
++            [self = m_self](auto, void*) {
++                if (!self)
++                    return;
++                auto m = self->m_monitor.lock();
++                // Re-enter through the backend so it still serializes pending page flips.
++                if (m && m->m_enabled && m->m_output && m->m_dpmsStatus)
++                    m->scheduleFrame();
++                else
++                    self->m_jitWake = 0;
++            },
++            nullptr);
++        g_pEventLoopManager->addTimer(m_jitTimer);
++    }
++    m_jitTimer->updateTimeout(std::chrono::microseconds(m_jitWake - now));
++    return true;
++}
++
++// Calibration requires a single submission with a known completion time.
++void CMonitorFrameScheduler::beforeCommit() {
++    if (m_sample.start && !m_sample.cpuEnd)
++        ++m_sample.attempts;
++}
++
++void CMonitorFrameScheduler::afterCommit() {
++    if (m_sample.start && !m_sample.cpuEnd)
++        m_sample.commitEnd = monoUs();
++}
++
++void CMonitorFrameScheduler::onComposed() {
++    // Only a successful synchronous composition inside our measured render is eligible.
++    if (!m_sample.start || m_sample.cpuEnd || !m_monitor)
++        return;
++    m_composed = true;
++    if (m_useGpu && m_monitor->m_inFence.isValid())
++        m_gpuFence = m_monitor->m_inFence.duplicate();
++}
++
++void CMonitorFrameScheduler::onPresented(int64_t stampUs) {
++    updateJitPolicy();
++    if (m_budget.enabled()) {
++        cancelJit();
++        const bool measuredProbe = m_composed && m_sample.cpuEnd && m_probe && m_sample.planned;
++        if (m_composed && m_sample.cpuEnd) {
++            // Reuse the existing EGL fence; never wait or force another GPU flush.
++            m_sample.finish(fenceTimeNs(m_gpuFence.get()) / 1000, stampUs);
++            m_gpuFence.reset();
++            m_budget.rendered(m_sample.start, m_sample.end(m_useGpu), m_sample.planned, m_sample.target);
++            const bool wasLocked = m_calibration.locked();
++            m_calibration.observe(m_sample, measuredProbe);
++            if (!wasLocked && m_calibration.locked())
++                g_pEventLoopManager->doLater(m_calibration.cacheWriter());
++            m_composed = false;
++            m_sample   = {};
++        }
++        m_budget.presented(stampUs, measuredProbe);
++    }
+     const auto PMONITOR = m_monitor.lock();
+     if (!PMONITOR || !newSchedulingEnabled())
+         return;
+@@ -100,6 +218,27 @@ void CMonitorFrameScheduler::onFrame() {
+         PMONITOR->m_tearingState.frameScheduledWhileBusy = false;
+     }
+ 
++    updateJitPolicy();
++    if (m_budget.enabled()) {
++        if (jitEligible()) {
++            if (deferJit())
++                return;
++            const auto planned = std::exchange(m_jitWake, 0);
++            m_gpuFence.reset();
++            m_composed = false;
++            m_sample   = {.start = monoUs(), .planned = planned, .target = m_jitTarget, .period = CJitBudget::periodFor(PMONITOR->m_refreshRate)};
++            auto self  = m_self;
++            PMONITOR->m_lastPresentationTimer.reset();
++            g_pHyprRenderer->renderMonitor(PMONITOR);
++            if (self)
++                m_sample.cpuEnd = monoUs();
++            return;
++        }
++        cancelJit();
++        m_calibration.pause();
++        m_budget.presented(0);
++    }
++
+     if (!newSchedulingEnabled()) {
+         PMONITOR->m_lastPresentationTimer.reset();
+ 
+diff --git a/src/output/MonitorFrameScheduler.hpp b/src/output/MonitorFrameScheduler.hpp
+index 11c130a..3b45d88 100644
+--- a/src/output/MonitorFrameScheduler.hpp
++++ b/src/output/MonitorFrameScheduler.hpp
+@@ -1,6 +1,8 @@
+ #pragma once
+ 
+ #include "Monitor.hpp"
++#include "JitBudget.hpp"
++#include "JitCalibration.hpp"
+ #include "../render/SyncFDManager.hpp"
+ 
+ #include <chrono>
+@@ -18,23 +20,39 @@ namespace Monitor {
+         CMonitorFrameScheduler& operator=(CMonitorFrameScheduler&&)      = delete;
+ 
+         void                    onSyncFired();
+-        void                    onPresented();
++        void                    onPresented(int64_t stampUs);
++        void                    beforeCommit();
++        void                    afterCommit();
+         void                    onFrame();
++        void                    onComposed();
+ 
+       private:
+-        bool                       canRender();
+-        void                       onFinishRender();
+-        bool                       newSchedulingEnabled();
+-
+-        bool                       m_renderAtFrame = true;
+-        bool                       m_pendingThird  = false;
+-        hrc::time_point            m_lastRenderBegun;
+-
+-        PHLMONITORREF              m_monitor;
+-
+-        UP<Render::ISyncFDManager> m_sync;
+-
+-        WP<CMonitorFrameScheduler> m_self;
++        void                           updateJitPolicy();
++        void                           cancelJit();
++        bool                           jitEligible();
++        bool                           deferJit();
++        CJitBudget                     m_budget;
++        CJitCalibration                m_calibration;
++        bool                           m_probe = false;
++        SJitSample                     m_sample;
++        Hyprutils::OS::CFileDescriptor m_gpuFence;
++        bool                           m_useGpu   = false;
++        bool                           m_composed = false;
++        SP<CEventLoopTimer>            m_jitTimer;
++        int64_t                        m_jitWake = 0, m_jitTarget = 0;
++        bool                           canRender();
++        void                           onFinishRender();
++        bool                           newSchedulingEnabled();
++
++        bool                           m_renderAtFrame = true;
++        bool                           m_pendingThird  = false;
++        hrc::time_point                m_lastRenderBegun;
++
++        PHLMONITORREF                  m_monitor;
++
++        UP<Render::ISyncFDManager>     m_sync;
++
++        WP<CMonitorFrameScheduler>     m_self;
+ 
+         friend class CMonitor;
+     };
+diff --git a/src/output/OutputCommitCoordinator.cpp b/src/output/OutputCommitCoordinator.cpp
+index 1338270..4a501e4 100644
+--- a/src/output/OutputCommitCoordinator.cpp
++++ b/src/output/OutputCommitCoordinator.cpp
+@@ -1,6 +1,7 @@
+ #include "OutputCommitCoordinator.hpp"
+ 
+ #include "Monitor.hpp"
++#include "MonitorFrameScheduler.hpp"
+ #include "../config/ConfigValue.hpp"
+ #include "../managers/eventLoop/EventLoopManager.hpp"
+ #include "../managers/screenshare/ScreenshareManager.hpp"
+@@ -138,6 +139,8 @@ COutputCommitCoordinator::eSubmitResult COutputCommitCoordinator::submitSynchron
+         return SUBMIT_FAILED;
+     }
+ 
++    if (frame.kind == FRAME_COMPOSED && m_monitor->m_frameScheduler)
++        m_monitor->m_frameScheduler->onComposed();
+     submitted(frame, false);
+     return SUBMIT_SYNCHRONOUS;
+ }
